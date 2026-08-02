@@ -53,12 +53,13 @@ FS_PCT=$(awk -v s="$FONT_SCALE" 'BEGIN{printf "%d", s * 100}')
 
 W=$("$CORE" get dialog_width  2>/dev/null)
 H=$("$CORE" get dialog_height 2>/dev/null)
-# Width takes only part of the font increase. Bigger text does need more room,
-# but not proportionally — the labels have slack, and a dialog past roughly
-# two-thirds of the screen stops being placeable: xfwm put an 1805px-wide one
-# at x=810 on a 2560px screen, hanging off both the right edge and the bottom.
-FS_W=$(( 100 + (FS_PCT - 100) * 60 / 100 ))
-[ -n "$W" ] || W=$(clamp $(( SW * 38 / 100 * FS_W / 100 )) 640 $((SW * 62 / 100)) )
+# Width takes only part of the font increase, and a smaller share of the screen
+# than height suggests it should. Two reasons: the rows are short — a resolution
+# and a few words — so extra width becomes empty column, not legibility; and a
+# dialog past roughly half the screen stops being placeable, as xfwm proved by
+# putting an 1805px-wide one at x=810 on a 2560px screen, off both edges.
+FS_W=$(( 100 + (FS_PCT - 100) * 45 / 100 ))
+[ -n "$W" ] || W=$(clamp $(( SW * 30 / 100 * FS_W / 100 )) 600 $((SW * 50 / 100)) )
 # 160 covers the heading, column titles and button row; 60 is one row.
 # Undershooting is the safer error: GTK will not shrink the list below what
 # fits, but it will happily leave dead space under two rows if this is too big.
