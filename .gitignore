@@ -1,0 +1,6 @@
+# a real config belongs in ~/.config/resswap/, never in the checkout —
+# it is machine-specific and this repo is public
+profiles.conf
+*.local
+*.swp
+.DS_Store

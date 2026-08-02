@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# resswap — switch an X11 display between named resolution profiles.
+#
+# All the logic lives here. The front ends (resswap-gui, resswap-menu) and any
+# shell wrappers only call this. Profiles are declared in the config file, never
+# in this script — see `resswap init` and share/profiles.example.conf.
+#
+# Why xrandr and not an edit to /etc/X11/xorg.conf.d/: on a headless, remote-only
+# box a bad xorg.conf means X does not come back and you have lost your only way
+# in. xrandr changes are runtime-only — the worst case is a reboot back to the
+# config default.
+
+set -uo pipefail
+
+VERSION="0.1.0"
+PROG="${0##*/}"
+
+CONFIG="${RESSWAP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/resswap/profiles.conf}"
+export DISPLAY="${DISPLAY:-:0}"
+
+# --- populated by load_config ------------------------------------------------
+OUTPUT=""
+STATE="${XDG_CONFIG_HOME:-$HOME/.config}/resswap/state"
+KEYS=()
+declare -A P_MODE=() P_FB=() P_LABEL=() MODELINE=()
+
+die()  { echo "$PROG: error: $*" >&2; exit 1; }
+warn() { echo "$PROG: $*" >&2; }
+
+expand_tilde() { case "$1" in "~/"*) printf '%s' "$HOME/${1#\~/}" ;; *) printf '%s' "$1" ;; esac; }
+trim() { local s=$1; s="${s#"${s%%[![:space:]]*}"}"; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
+
+# --- config ------------------------------------------------------------------
+
+# Format (see share/profiles.example.conf):
+#   output   = DVI-D-0
+#   state    = ~/.config/resswap/state
+#   profile <key> = <mode> | <framebuffer> | <label>
+#   modeline <mode> = <pclk> <htimings...> <vtimings...> <flags>
+load_config() {
+  [ -r "$CONFIG" ] || return 1
+  local lineno=0 line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line="${line%%#*}"
+    line=$(trim "$line")
+    [ -n "$line" ] || continue
+
+    case "$line" in
+      profile\ *)
+        key=$(trim "${line#profile }"); val="${key#*=}"; key=$(trim "${key%%=*}")
+        [ -n "$key" ] || { warn "$CONFIG:$lineno: profile with no name — skipped"; continue; }
+        local mode fb label
+        IFS='|' read -r mode fb label <<<"$val"
+        mode=$(trim "${mode:-}"); fb=$(trim "${fb:-}"); label=$(trim "${label:-}")
+        [ -n "$mode" ] || { warn "$CONFIG:$lineno: profile '$key' has no mode — skipped"; continue; }
+        # a bare framebuffer is the common case: default it to the mode name
+        # minus any trailing 'R' (the reduced-blanking marker is not a geometry)
+        [ -n "$fb" ] || fb="${mode%R}"
+        KEYS+=("$key"); P_MODE[$key]=$mode; P_FB[$key]=$fb; P_LABEL[$key]=${label:-$fb}
+        ;;
+      modeline\ *)
+        key=$(trim "${line#modeline }"); val=$(trim "${key#*=}"); key=$(trim "${key%%=*}")
+        [ -n "$key" ] && [ -n "$val" ] || { warn "$CONFIG:$lineno: bad modeline — skipped"; continue; }
+        MODELINE[$key]=$val
+        ;;
+      *=*)
+        val=$(trim "${line#*=}"); key=$(trim "${line%%=*}")
+        case "$key" in
+          output) OUTPUT=$val ;;
+          state)  STATE=$(expand_tilde "$val") ;;
+          *)      warn "$CONFIG:$lineno: unknown setting '$key' — ignored" ;;
+        esac
+        ;;
+      *) warn "$CONFIG:$lineno: cannot parse '$line' — ignored" ;;
+    esac
+  done <"$CONFIG"
+  return 0
+}
+
+need_config() {
+  load_config || die "no config at $CONFIG
+Run '$PROG init' to generate one from the display you are on right now."
+  [ ${#KEYS[@]} -gt 0 ] || die "no profiles defined in $CONFIG"
+}
+
+# --- X11 ---------------------------------------------------------------------
+
+xorg_up() { xrandr >/dev/null 2>&1; }
+
+# "2560x1080" — the framebuffer size, which is what actually decides how much
+# desktop you get. The mode alone can differ from it while panning.
+current_geom() { xrandr 2>/dev/null | awk '/^Screen /{gsub(",","",$10); print $8 "x" $10}'; }
+
+first_connected_output() { xrandr 2>/dev/null | awk '/ connected/{print $1; exit}'; }
+
+resolve_output() {
+  [ -n "$OUTPUT" ] && { printf '%s' "$OUTPUT"; return 0; }
+  local o; o=$(first_connected_output)
+  [ -n "$o" ] || return 1
+  printf '%s' "$o"
+}
+
+saved_profile() { [ -r "$STATE" ] && cat "$STATE" || true; }
+
+save_profile() {
+  local dir; dir=$(dirname "$STATE")
+  mkdir -p "$dir" 2>/dev/null || { warn "cannot create $dir — profile not remembered"; return 1; }
+  printf '%s' "$1" >"$STATE" 2>/dev/null || warn "cannot write $STATE — profile not remembered"
+}
+
+# --- actions -----------------------------------------------------------------
+
+apply() {
+  local key=$1
+  [ -n "${P_MODE[$key]:-}" ] || die "unknown profile '$key' (try: $PROG list)"
+  xorg_up || die "Xorg is not running on DISPLAY=$DISPLAY — start the desktop first"
+
+  local out mode fb
+  out=$(resolve_output) || die "no connected output found on DISPLAY=$DISPLAY"
+  mode=${P_MODE[$key]}; fb=${P_FB[$key]}
+
+  # Register the modeline if this X server does not know the mode yet. This has
+  # to happen at runtime, not in xorg.conf: every X restart forgets it again.
+  # Idempotent — a mode that is already present is left alone.
+  if ! xrandr | awk '{print $1}' | grep -qx "$mode"; then
+    if [ -n "${MODELINE[$mode]:-}" ]; then
+      # shellcheck disable=SC2086 -- modeline is a list of numbers, must word-split
+      xrandr --newmode "$mode" ${MODELINE[$mode]} 2>/dev/null
+    fi
+    xrandr --addmode "$out" "$mode" 2>/dev/null \
+      || die "output $out will not take mode $mode.
+Either the driver rejected it, or the profile needs a 'modeline' line in $CONFIG.
+Generate one with:  cvt -r <width> <height> 60"
+  fi
+
+  # --fb is required in BOTH directions. Without it the framebuffer keeps its
+  # previous size, and a desktop larger than the mode pans with the mouse
+  # instead of fitting the screen.
+  xrandr --output "$out" --mode "$mode" --fb "$fb" \
+    || die "xrandr could not switch $out to $mode"
+
+  save_profile "$key"
+  printf '%s\n' "$fb"
+}
+
+cmd_list() {
+  local k
+  for k in "${KEYS[@]}"; do
+    printf '%s\t%s\t%s\n' "$k" "${P_FB[$k]}" "${P_LABEL[$k]}"
+  done
+}
+
+cmd_status() {
+  local cur saved out
+  cur=$(current_geom); saved=$(saved_profile); out=$(resolve_output || true)
+  printf 'current:  %s\n' "${cur:-Xorg not running (DISPLAY=$DISPLAY)}"
+  printf 'saved:    %s\n' "${saved:-none}"
+  printf 'output:   %s%s\n' "${out:-unknown}" "$([ -z "$OUTPUT" ] && [ -n "$out" ] && printf ' (auto-detected)')"
+  printf 'config:   %s\n' "$CONFIG"
+  echo
+  local k mark
+  for k in "${KEYS[@]}"; do
+    [ "${P_FB[$k]}" = "$cur" ] && mark='*' || mark=' '
+    printf ' %s %-10s %-12s %s\n' "$mark" "$k" "${P_FB[$k]}" "${P_LABEL[$k]}"
+  done
+}
+
+# Re-apply whatever was last chosen. Xorg always comes back at its own config
+# default, so this belongs in whatever starts the desktop.
+cmd_restore() {
+  local key; key=$(saved_profile)
+  [ -n "$key" ] || { echo "nothing saved yet — nothing to restore"; return 0; }
+  [ -n "${P_MODE[$key]:-}" ] || die "saved profile '$key' no longer exists in $CONFIG"
+  apply "$key"
+}
+
+# Write a starter config from the display we are attached to right now.
+cmd_init() {
+  if [ -e "$CONFIG" ]; then
+    die "$CONFIG already exists — edit it, or delete it first"
+  fi
+  xorg_up || die "Xorg is not running on DISPLAY=$DISPLAY — start the desktop first, then run init"
+  local out cur
+  out=$(first_connected_output) || true
+  [ -n "$out" ] || die "no connected output found on DISPLAY=$DISPLAY"
+  cur=$(current_geom)
+
+  mkdir -p "$(dirname "$CONFIG")" || die "cannot create $(dirname "$CONFIG")"
+  {
+    echo "# ResSwap profiles — generated by '$PROG init' on $(date +%Y-%m-%d)"
+    echo "# Format:  profile <key> = <mode> | <framebuffer> | <label>"
+    echo "# Apply a profile with:  $PROG <key>"
+    echo
+    echo "output = $out"
+    echo
+    echo "# Modes this output already advertises. Delete the ones you will not use —"
+    echo "# a short list makes the picker useful; all of them makes it noise."
+    local mode
+    while read -r mode; do
+      [ -n "$mode" ] || continue
+      printf 'profile %-12s = %-12s | %-12s | %s\n' \
+        "${mode//[^0-9a-zA-Z]/_}" "$mode" "${mode%R}" "$([ "${mode%R}" = "$cur" ] && echo 'in use right now' || echo 'change me')"
+    done < <(xrandr | awk -v o="$out" '
+      $1 == o {found=1; next}
+      found && /^[A-Za-z]/ {exit}
+      found && NF {print $1}' | head -12)
+    echo
+    echo "# A mode X does not already know needs its timings here as well."
+    echo "# Generate them with:  cvt -r <width> <height> 60"
+    echo "# modeline 2560x1080R = 181.25 2560 2608 2640 2720 1080 1083 1093 1111 +hsync -vsync"
+  } >"$CONFIG" || die "cannot write $CONFIG"
+
+  echo "wrote $CONFIG"
+  echo "Open it and keep only the profiles you actually want, then run: $PROG list"
+}
+
+# Everything that is usually wrong, checked in the order it usually breaks.
+cmd_doctor() {
+  local rc=0 out
+  printf 'DISPLAY            %s\n' "$DISPLAY"
+
+  if xorg_up; then
+    printf 'Xorg               ok (%s)\n' "$(current_geom)"
+  else
+    printf 'Xorg               NOT REACHABLE on %s\n' "$DISPLAY"; rc=1
+  fi
+
+  if [ -r "$CONFIG" ]; then
+    printf 'config             %s\n' "$CONFIG"
+  else
+    printf 'config             MISSING — run: %s init\n' "$PROG"; rc=1
+  fi
+  printf 'profiles           %s\n' "${#KEYS[@]}"
+
+  if out=$(resolve_output); then
+    printf 'output             %s\n' "$out"
+    local k mode
+    for k in "${KEYS[@]}"; do
+      mode=${P_MODE[$k]}
+      if xrandr 2>/dev/null | awk '{print $1}' | grep -qx "$mode"; then
+        printf '  %-12s %-12s known to X\n' "$k" "$mode"
+      elif [ -n "${MODELINE[$mode]:-}" ]; then
+        printf '  %-12s %-12s not known — will be added from config modeline\n' "$k" "$mode"
+      else
+        printf '  %-12s %-12s NOT KNOWN and no modeline in config\n' "$k" "$mode"; rc=1
+      fi
+    done
+  else
+    printf 'output             NONE CONNECTED\n'; rc=1
+  fi
+
+  printf 'state file         %s%s\n' "$STATE" "$([ -e "$STATE" ] || printf ' (not written yet)')"
+  printf 'zenity             %s\n' "$(command -v zenity || echo 'missing — GUI picker will not run')"
+  return $rc
+}
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — switch an X11 display between named resolution profiles
+
+usage: $PROG <profile>     apply a profile and remember it
+       $PROG list          profiles, tab-separated (key, framebuffer, label)
+       $PROG status        what is active now, and what is available
+       $PROG current       framebuffer geometry in use, e.g. 2560x1080
+       $PROG saved         key of the last profile applied
+       $PROG restore       re-apply the saved profile (use after X restarts)
+       $PROG init          write a starter config from the current display
+       $PROG doctor        check the setup and report what is wrong
+       $PROG version
+
+config: $CONFIG
+        override the path with RESSWAP_CONFIG=/some/file
+EOF
+}
+
+case "${1:-status}" in
+  -h|--help|help) usage ;;
+  version|--version) echo "$PROG $VERSION" ;;
+  init)    load_config >/dev/null 2>&1 || true; cmd_init ;;
+  doctor)  load_config >/dev/null 2>&1 || true; cmd_doctor ;;
+  list)    need_config; cmd_list ;;
+  status)  need_config; cmd_status ;;
+  current) current_geom ;;
+  saved)   load_config >/dev/null 2>&1 || true; saved_profile ;;
+  restore) need_config; cmd_restore ;;
+  -*)      die "unknown option '$1' (try: $PROG --help)" ;;
+  *)       need_config; apply "$1" ;;
+esac

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# resswap-gui — zenity front end for resswap. This is what the desktop icon runs.
+#
+# Front end only: no resolution logic lives here. If a profile is wrong, fix the
+# config file, not this script.
+#
+# GTK dialogs need a working GL/DRI stack. On an NVIDIA headless box missing
+# libnvidia-gl-<ver>, zenity dies with an X BadDrawable on DRI3 — that is the
+# driver, not this script. resswap-menu is the terminal fallback for that case.
+
+set -uo pipefail
+
+PROG="${0##*/}"
+CORE="$(dirname "$(readlink -f "$0")")/resswap"
+[ -x "$CORE" ] || CORE=$(command -v resswap)
+export DISPLAY="${DISPLAY:-:0}"
+TITLE="Display Resolution"
+
+fail() {
+  zenity --error --title="$TITLE" --width=380 --text="$1" 2>/dev/null \
+    || echo "$PROG: $1" >&2
+  exit 1
+}
+
+[ -n "${CORE:-}" ] && [ -x "$CORE" ] || fail "Cannot find the <tt>resswap</tt> command."
+
+CURRENT=$("$CORE" current 2>/dev/null)
+[ -n "$CURRENT" ] || fail "Xorg is not running.\n\nStart the desktop session first, then try again."
+
+if ! LIST=$("$CORE" list 2>&1); then
+  fail "No profiles are configured.\n\n<tt>$LIST</tt>"
+fi
+SAVED=$("$CORE" saved 2>/dev/null)
+
+# zenity radiolist rows: selected, key, resolution, label
+rows=()
+while IFS=$'\t' read -r key geom label; do
+  [ -n "$key" ] || continue
+  [ "$geom" = "$CURRENT" ] && rows+=(TRUE) || rows+=(FALSE)
+  rows+=("$key" "$geom" "$label")
+done <<<"$LIST"
+
+[ ${#rows[@]} -gt 0 ] || fail "No profiles are configured."
+
+choice=$(zenity --list --radiolist \
+  --title="$TITLE" \
+  --width=440 --height=280 \
+  --text="Currently: <b>$CURRENT</b>${SAVED:+  (saved: $SAVED)}\nPick a profile — one display, one profile at a time." \
+  --column="" --column="Profile" --column="Resolution" --column="Use for" \
+  --hide-column=2 --print-column=2 \
+  "${rows[@]}" 2>/dev/null)
+
+# empty = Cancel or window closed
+[ -n "$choice" ] || exit 0
+
+if out=$("$CORE" "$choice" 2>&1); then
+  notify-send -i video-display "$TITLE" "Switched to $out" 2>/dev/null \
+    || zenity --info --title="$TITLE" --width=300 --text="Switched to <b>$out</b>" 2>/dev/null
+else
+  fail "Could not switch:\n\n<tt>$out</tt>"
+fi

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# resswap-menu — terminal front end for resswap, for when zenity cannot run.
+#
+# The GUI picker needs a working GL/DRI stack. On a headless NVIDIA box with the
+# compute-only driver userspace, GTK dialogs die on the DRI3 extension; a plain
+# terminal keeps working. Point the desktop icon at this one if that happens.
+#
+# Front end only — profiles live in the config file.
+
+set -uo pipefail
+
+CORE="$(dirname "$(readlink -f "$0")")/resswap"
+[ -x "$CORE" ] || CORE=$(command -v resswap)
+export DISPLAY="${DISPLAY:-:0}"
+
+B=$'\e[1m'; DIM=$'\e[2m'; G=$'\e[32m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+
+pause_exit() { echo; printf '%s' "${DIM}Press Enter to close...${N}"; read -r _; exit "${1:-0}"; }
+
+printf '\n  %s┌────────────────────────────────────────────┐%s\n' "$C" "$N"
+printf '  %s│%s   %sDisplay Resolution%s                       %s│%s\n' "$C" "$N" "$B" "$N" "$C" "$N"
+printf '  %s└────────────────────────────────────────────┘%s\n\n' "$C" "$N"
+
+if [ -z "${CORE:-}" ] || [ ! -x "$CORE" ]; then
+  printf '  %s✗ Cannot find the resswap command%s\n' "$R" "$N"; pause_exit 1
+fi
+
+CURRENT=$("$CORE" current 2>/dev/null)
+if [ -z "$CURRENT" ]; then
+  printf '  %s✗ Xorg is not running.%s\n\n  Start the desktop session first.\n' "$R" "$N"
+  pause_exit 1
+fi
+
+if ! LIST=$("$CORE" list 2>&1); then
+  printf '  %s✗ No profiles configured:%s\n\n%s\n' "$R" "$N" "$LIST"; pause_exit 1
+fi
+SAVED=$("$CORE" saved 2>/dev/null)
+
+printf '  Currently:  %s%s%s' "$B$G" "$CURRENT" "$N"
+[ -n "$SAVED" ] && printf '   %s(saved: %s)%s' "$DIM" "$SAVED" "$N"
+printf '\n\n  %sOne display — pick one profile.%s\n\n' "$DIM" "$N"
+
+keys=(); n=0
+while IFS=$'\t' read -r key geom label; do
+  [ -n "$key" ] || continue
+  n=$((n + 1)); keys+=("$key")
+  [ "$geom" = "$CURRENT" ] && mark="${G}●${N}" || mark="${DIM}○${N}"
+  printf '   %s  %s%s)%s  %-12s %s%s%s\n' "$mark" "$B" "$n" "$N" "$geom" "$DIM" "$label" "$N"
+done <<<"$LIST"
+
+if [ "$n" -eq 0 ]; then
+  printf '  %s✗ No profiles configured%s\n' "$R" "$N"; pause_exit 1
+fi
+printf '      %sq)%s  quit\n\n' "$B" "$N"
+
+printf '  Choose [1-%s/q]: ' "$n"
+read -r choice
+
+case "$choice" in
+  q|Q|"") printf '\n  %sno change%s\n' "$DIM" "$N"; pause_exit 0 ;;
+esac
+if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "$n" ]; then
+  printf '\n  %s✗ invalid choice: %s%s\n' "$R" "$choice" "$N"; pause_exit 1
+fi
+
+sel="${keys[$((choice - 1))]}"
+printf '\n  switching to %s%s%s ...\n' "$B" "$sel" "$N"
+
+if out=$("$CORE" "$sel" 2>&1); then
+  printf '  %s✓ now at %s%s\n' "$G" "$out" "$N"
+  printf '  %ssaved — it will be re-applied the next time the desktop starts%s\n' "$DIM" "$N"
+  printf '  %sif the client still shows the old size, reconnect it%s\n' "$DIM" "$N"
+  notify-send -i video-display "Display Resolution" "Switched to $out" 2>/dev/null
+  sleep 3
+else
+  printf '  %s✗ failed:%s\n\n%s\n' "$R" "$N" "$out"; pause_exit 1
+fi
