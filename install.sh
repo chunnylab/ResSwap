@@ -56,6 +56,19 @@ if [ "$NO_ICON" -eq 0 ] && [ -d "$DESKTOP_DIR" ]; then
   # XFCE and GNOME each want their own "yes, this launcher is safe" marker
   gio set "$DESKTOP_DIR/resswap.desktop" metadata::trusted true 2>/dev/null || true
   say "added desktop icon in $DESKTOP_DIR"
+
+  # A launcher you are replacing is invisible once it shares this one's name and
+  # icon — you click the wrong one and conclude the new version does nothing.
+  for other in "$DESKTOP_DIR"/*.desktop; do
+    [ -e "$other" ] || continue
+    [ "$other" = "$DESKTOP_DIR/resswap.desktop" ] && continue
+    if grep -q '^Name=Display Resolution$' "$other" 2>/dev/null; then
+      say ""
+      say "warning: $(basename "$other") is also called \"Display Resolution\"."
+      say "         Two identical-looking icons — delete that one, or you will"
+      say "         not be able to tell which is which."
+    fi
+  done
 fi
 
 # --- config ------------------------------------------------------------------
