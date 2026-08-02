@@ -112,8 +112,8 @@ modeline 2560x1080R = 181.25 2560 2608 2640 2720 1080 1083 1093 1111 +hsync -vsy
 | `output` | xrandr output to drive. Omit it to use the first connected one. |
 | `state` | where the last profile is remembered. Optional. |
 | `confirm_seconds` | how long to wait for confirmation before reverting. `0` disables it. Default `15`. |
-| `font_scale` | text size in the picker, as a multiplier. Raise it if the dialog is hard to read over a stream. Default `1.0`. |
-| `dialog_width` / `dialog_height` | picker size in pixels. Omit both and it is sized from the screen and the profile count. |
+| `font_scale` | how big the picker is, as a multiplier — scales the text and grows the window to match. Default `1.0`. |
+| `dialog_width` / `dialog_height` | picker size in pixels, if you would rather set it yourself. Omit both and it is sized from the screen, the profile count and `font_scale`. |
 | `mode` | the xrandr mode name, exactly as `xrandr` prints it. |
 | `framebuffer` | desktop size. Optional — defaults to the mode name without a trailing `R`. |
 | `label` | shown in the picker. Say what the profile is *for*, not how big it is. |
@@ -176,9 +176,11 @@ validating it away — on NVIDIA that means relaxing `ModeValidation` in your
 **The desktop pans around under the mouse.** The framebuffer is bigger than the
 mode. That is what the `framebuffer` field prevents; check it matches the mode.
 
-**The picker text is too small.** Raise `font_scale`. It scales the text without
-changing the window, which is usually what you want; the window itself already
-sizes to the screen.
+**The picker is too small.** Raise `font_scale` — it scales the text and grows
+the window with it, so it is the only number you need to touch. `1.8` roughly
+fills a comfortable half of the screen. Sizes are capped at 62% of the screen
+width and 60% of its height, because a dialog larger than that stops being
+placeable; set `dialog_width` and `dialog_height` explicitly to override.
 
 **The picker window never appears.** GTK needs a working GL/DRI stack. On an
 NVIDIA host with only the compute-only driver userspace installed, zenity dies on

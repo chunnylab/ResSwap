@@ -17,7 +17,8 @@ export DISPLAY="${DISPLAY:-:0}"
 TITLE="Display Resolution"
 
 fail() {
-  zenity --error --title="$TITLE" --width=420 --text="$1" 2>/dev/null \
+  # FS_PCT is not known yet on the earliest failures, hence the default
+  zenity --error --title="$TITLE" --width=$(( 460 * ${FS_PCT:-100} / 100 )) --text="$1" 2>/dev/null \
     || echo "$PROG: $1" >&2
   exit 1
 }
@@ -33,32 +34,60 @@ fi
 
 # --- sizing ------------------------------------------------------------------
 # A fixed pixel size is wrong on at least one of the resolutions this tool
-# exists to switch between, so derive it. Width follows the screen — the labels
-# are the long part. Height follows the profile count, because sizing it to the
-# screen leaves a dialog that is mostly empty space.
+# exists to switch between, so derive it: width from the screen, height from the
+# profile count (sizing height to the screen leaves a mostly empty dialog), and
+# both from font_scale — one knob moves the whole dialog together, which is what
+# someone reaching for it actually wants.
 clamp() { local v=$1 lo=$2 hi=$3; [ "$v" -lt "$lo" ] && v=$lo; [ "$v" -gt "$hi" ] && v=$hi; echo "$v"; }
 
 SW=${CURRENT%x*}; SH=${CURRENT#*x}
 NPROFILES=$(printf '%s\n' "$LIST" | grep -c .)
 
-# Text size only — GDK_SCALE would blow up the whole window with it.
+# GDK_DPI_SCALE, not GDK_SCALE: this scales text and leaves widget geometry
+# alone, so the window size stays ours to compute below.
 FONT_SCALE=$("$CORE" get font_scale 2>/dev/null)
 [[ "$FONT_SCALE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || FONT_SCALE=1.0
 [ "$FONT_SCALE" != "1.0" ] && export GDK_DPI_SCALE="$FONT_SCALE"
-# integer percent, so the row height can scale with the font in shell arithmetic
+# integer percent, so the geometry can scale with the font in shell arithmetic
 FS_PCT=$(awk -v s="$FONT_SCALE" 'BEGIN{printf "%d", s * 100}')
 
 W=$("$CORE" get dialog_width  2>/dev/null)
 H=$("$CORE" get dialog_height 2>/dev/null)
-[ -n "$W" ] || W=$(clamp $((SW * 42 / 100)) 560 1000)
-# 150 covers the heading, column titles and button row; 56 is one row. Both grow
-# with the font, since everything in the dialog does. Undershooting is the safer
-# error: GTK will not shrink the list below what fits, but it will happily leave
-# a screenful of dead space under two rows if the number is too big.
-[ -n "$H" ] || H=$(clamp $(( (150 + NPROFILES * 56) * FS_PCT / 100 )) 320 $((SH * 80 / 100)) )
+# Width takes only part of the font increase. Bigger text does need more room,
+# but not proportionally — the labels have slack, and a dialog past roughly
+# two-thirds of the screen stops being placeable: xfwm put an 1805px-wide one
+# at x=810 on a 2560px screen, hanging off both the right edge and the bottom.
+FS_W=$(( 100 + (FS_PCT - 100) * 60 / 100 ))
+[ -n "$W" ] || W=$(clamp $(( SW * 38 / 100 * FS_W / 100 )) 640 $((SW * 62 / 100)) )
+# 160 covers the heading, column titles and button row; 60 is one row.
+# Undershooting is the safer error: GTK will not shrink the list below what
+# fits, but it will happily leave dead space under two rows if this is too big.
+[ -n "$H" ] || H=$(clamp $(( (160 + NPROFILES * 60) * FS_PCT / 100 )) 360 $((SH * 60 / 100)) )
 
 CONFIRM=$("$CORE" get confirm_seconds 2>/dev/null)
 [[ "$CONFIRM" =~ ^[0-9]+$ ]] || CONFIRM=0
+
+# xfwm places dialogs under the mouse pointer, which put a 1494px-wide picker at
+# x=1094 on a 2560px screen — 28px off the right edge and 16px above the top.
+# zenity cannot ask for a position, so nudge the window once it exists. Runs
+# detached because the dialog that follows blocks. No xdotool, no centring; the
+# dialog is still perfectly usable, just wherever the pointer left it.
+centre_when_mapped() {
+  command -v xdotool >/dev/null 2>&1 || return 0
+  (
+    for _ in $(seq 25); do
+      wid=$(xdotool search --name "^$TITLE\$" 2>/dev/null | tail -1)
+      if [ -n "$wid" ]; then
+        eval "$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null)"
+        [ -n "${WIDTH:-}" ] && xdotool windowmove "$wid" \
+          $(( SW > WIDTH ? (SW - WIDTH) / 2 : 0 )) \
+          $(( SH > HEIGHT ? (SH - HEIGHT) / 2 : 0 )) 2>/dev/null
+        return 0
+      fi
+      sleep 0.15
+    done
+  ) &
+}
 
 # --- picker ------------------------------------------------------------------
 SAVED=$("$CORE" saved 2>/dev/null)
@@ -75,6 +104,7 @@ done <<<"$LIST"
 
 [ ${#rows[@]} -gt 0 ] || fail "No profiles are configured."
 
+centre_when_mapped
 choice=$(zenity --list --radiolist \
   --title="$TITLE" \
   --width="$W" --height="$H" \
@@ -105,9 +135,10 @@ fi
 # zenity 4.2 the progress dialog's Cancel does not reliably come back as an exit
 # code, and the button that undoes a bad switch is the one thing here that
 # cannot be allowed to be flaky. Exit codes: 0 keep, 1 revert now, 5 timed out.
+centre_when_mapped
 zenity --question \
   --title="$TITLE" \
-  --width=$(( W > 620 ? 620 : W )) \
+  --width=$(( W > 660 * FS_PCT / 100 ? 660 * FS_PCT / 100 : W )) \
   --text="<big>Keep <b>$out</b>?</big>\n\nGoing back to <b>$REVERT_TO</b> in $CONFIRM seconds if you do not answer." \
   --ok-label="Keep it" \
   --cancel-label="Go back now" \
