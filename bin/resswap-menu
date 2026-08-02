@@ -13,7 +13,7 @@ CORE="$(dirname "$(readlink -f "$0")")/resswap"
 [ -x "$CORE" ] || CORE=$(command -v resswap)
 export DISPLAY="${DISPLAY:-:0}"
 
-B=$'\e[1m'; DIM=$'\e[2m'; G=$'\e[32m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+B=$'\e[1m'; DIM=$'\e[2m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
 
 pause_exit() { echo; printf '%s' "${DIM}Press Enter to close...${N}"; read -r _; exit "${1:-0}"; }
 
@@ -35,6 +35,9 @@ if ! LIST=$("$CORE" list 2>&1); then
   printf '  %s✗ No profiles configured:%s\n\n%s\n' "$R" "$N" "$LIST"; pause_exit 1
 fi
 SAVED=$("$CORE" saved 2>/dev/null)
+REVERT_TO=$("$CORE" current-key 2>/dev/null) || REVERT_TO="$SAVED"
+CONFIRM=$("$CORE" get confirm_seconds 2>/dev/null)
+[[ "$CONFIRM" =~ ^[0-9]+$ ]] || CONFIRM=0
 
 printf '  Currently:  %s%s%s' "$B$G" "$CURRENT" "$N"
 [ -n "$SAVED" ] && printf '   %s(saved: %s)%s' "$DIM" "$SAVED" "$N"
@@ -66,12 +69,36 @@ fi
 sel="${keys[$((choice - 1))]}"
 printf '\n  switching to %s%s%s ...\n' "$B" "$sel" "$N"
 
-if out=$("$CORE" "$sel" 2>&1); then
-  printf '  %s✓ now at %s%s\n' "$G" "$out" "$N"
-  printf '  %ssaved — it will be re-applied the next time the desktop starts%s\n' "$DIM" "$N"
-  printf '  %sif the client still shows the old size, reconnect it%s\n' "$DIM" "$N"
-  notify-send -i video-display "Display Resolution" "Switched to $out" 2>/dev/null
-  sleep 3
-else
+if ! out=$("$CORE" "$sel" 2>&1); then
   printf '  %s✗ failed:%s\n\n%s\n' "$R" "$N" "$out"; pause_exit 1
 fi
+
+printf '  %s✓ now at %s%s\n\n' "$G" "$out" "$N"
+
+# Doing nothing has to be what undoes it: if the new mode is unreadable, or the
+# streaming client cannot follow it, there is nobody left to press a key.
+if [ "$CONFIRM" -gt 0 ] && [ -n "$REVERT_TO" ]; then
+  kept=0
+  for ((i = CONFIRM; i > 0; i--)); do
+    printf '\r  %sKeep it?%s press Enter within %2ds  %s(no answer → back to %s)%s ' \
+      "$B" "$N" "$i" "$DIM" "$REVERT_TO" "$N"
+    if read -r -t 1 _; then kept=1; break; fi
+  done
+  printf '\r\033[K'
+  if [ "$kept" -eq 0 ]; then
+    printf '  %s↩ not confirmed — going back to %s%s\n' "$Y" "$REVERT_TO" "$N"
+    if back=$("$CORE" "$REVERT_TO" 2>&1); then
+      printf '  %s✓ back at %s%s\n' "$G" "$back" "$N"
+      notify-send -i video-display "Display Resolution" "Not confirmed — back to $back" 2>/dev/null
+    else
+      printf '  %s✗ could not go back:%s\n\n%s\n' "$R" "$N" "$back"
+    fi
+    pause_exit 0
+  fi
+fi
+
+printf '  %s✓ kept %s%s\n' "$G" "$out" "$N"
+printf '  %ssaved — it will be re-applied the next time the desktop starts%s\n' "$DIM" "$N"
+printf '  %sif the client still shows the old size, reconnect it%s\n' "$DIM" "$N"
+notify-send -i video-display "Display Resolution" "Switched to $out" 2>/dev/null
+sleep 3

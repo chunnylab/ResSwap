@@ -34,6 +34,7 @@ wrong:
   shrinking.
 - **Remembers the last profile,** so the desktop can come back up in it —
   `resswap restore` after X starts.
+- **Puts itself back if you do not confirm.** See below.
 
 Written for a headless NVIDIA host with a virtual display
 ([sunshine-headless-vram-no-dummy](https://github.com/chunnytechmate/sunshine-headless-vram-no-dummy)),
@@ -67,6 +68,30 @@ the profiles you actually want.
 `./install.sh --no-desktop-icon` skips the desktop icon.
 `./uninstall.sh` removes all of it; add `--purge` to drop the config as well.
 
+## The safety net
+
+Switching resolution is the one desktop setting that can take away your ability
+to undo it. If the new mode is one the display cannot show, or the streaming
+client will not follow, there is nothing left to click.
+
+So after every switch ResSwap asks whether to keep it, and **goes back on its
+own if nobody answers within 15 seconds**:
+
+```
+                  Keep 1552x1072?
+
+    Going back to pc in 15 seconds if you do not answer.
+
+         [ Go back now ]        [ Keep it ]
+```
+
+Only an explicit *Keep it* keeps the change. The countdown expiring, the dialog
+failing to appear, the session dying — all revert, because those are exactly the
+cases where you cannot see or click anything.
+
+The terminal front end does the same thing with a keypress. Set
+`confirm_seconds = 0` to switch with no confirmation at all.
+
 ## Configuration
 
 Everything machine-specific lives in `~/.config/resswap/profiles.conf`. Nothing
@@ -86,6 +111,9 @@ modeline 2560x1080R = 181.25 2560 2608 2640 2720 1080 1083 1093 1111 +hsync -vsy
 |---|---|
 | `output` | xrandr output to drive. Omit it to use the first connected one. |
 | `state` | where the last profile is remembered. Optional. |
+| `confirm_seconds` | how long to wait for confirmation before reverting. `0` disables it. Default `15`. |
+| `font_scale` | text size in the picker, as a multiplier. Raise it if the dialog is hard to read over a stream. Default `1.0`. |
+| `dialog_width` / `dialog_height` | picker size in pixels. Omit both and it is sized from the screen and the profile count. |
 | `mode` | the xrandr mode name, exactly as `xrandr` prints it. |
 | `framebuffer` | desktop size. Optional — defaults to the mode name without a trailing `R`. |
 | `label` | shown in the picker. Say what the profile is *for*, not how big it is. |
@@ -112,7 +140,9 @@ annotated version.
 | `resswap status` | what is active now, and what is available |
 | `resswap list` | profiles, tab-separated — for scripts |
 | `resswap current` | framebuffer geometry in use, e.g. `2560x1080` |
+| `resswap current-key` | profile key matching what is on screen right now |
 | `resswap saved` | key of the last profile applied |
+| `resswap get <name>` | read a config setting |
 | `resswap restore` | re-apply the saved profile, after X restarts |
 | `resswap init` | write a starter config from the current display |
 | `resswap doctor` | check the setup and report what is wrong |
@@ -145,6 +175,10 @@ validating it away — on NVIDIA that means relaxing `ModeValidation` in your
 
 **The desktop pans around under the mouse.** The framebuffer is bigger than the
 mode. That is what the `framebuffer` field prevents; check it matches the mode.
+
+**The picker text is too small.** Raise `font_scale`. It scales the text without
+changing the window, which is usually what you want; the window itself already
+sizes to the screen.
 
 **The picker window never appears.** GTK needs a working GL/DRI stack. On an
 NVIDIA host with only the compute-only driver userspace installed, zenity dies on

@@ -17,7 +17,7 @@ export DISPLAY="${DISPLAY:-:0}"
 TITLE="Display Resolution"
 
 fail() {
-  zenity --error --title="$TITLE" --width=380 --text="$1" 2>/dev/null \
+  zenity --error --title="$TITLE" --width=420 --text="$1" 2>/dev/null \
     || echo "$PROG: $1" >&2
   exit 1
 }
@@ -30,9 +30,42 @@ CURRENT=$("$CORE" current 2>/dev/null)
 if ! LIST=$("$CORE" list 2>&1); then
   fail "No profiles are configured.\n\n<tt>$LIST</tt>"
 fi
-SAVED=$("$CORE" saved 2>/dev/null)
 
-# zenity radiolist rows: selected, key, resolution, label
+# --- sizing ------------------------------------------------------------------
+# A fixed pixel size is wrong on at least one of the resolutions this tool
+# exists to switch between, so derive it. Width follows the screen — the labels
+# are the long part. Height follows the profile count, because sizing it to the
+# screen leaves a dialog that is mostly empty space.
+clamp() { local v=$1 lo=$2 hi=$3; [ "$v" -lt "$lo" ] && v=$lo; [ "$v" -gt "$hi" ] && v=$hi; echo "$v"; }
+
+SW=${CURRENT%x*}; SH=${CURRENT#*x}
+NPROFILES=$(printf '%s\n' "$LIST" | grep -c .)
+
+# Text size only — GDK_SCALE would blow up the whole window with it.
+FONT_SCALE=$("$CORE" get font_scale 2>/dev/null)
+[[ "$FONT_SCALE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || FONT_SCALE=1.0
+[ "$FONT_SCALE" != "1.0" ] && export GDK_DPI_SCALE="$FONT_SCALE"
+# integer percent, so the row height can scale with the font in shell arithmetic
+FS_PCT=$(awk -v s="$FONT_SCALE" 'BEGIN{printf "%d", s * 100}')
+
+W=$("$CORE" get dialog_width  2>/dev/null)
+H=$("$CORE" get dialog_height 2>/dev/null)
+[ -n "$W" ] || W=$(clamp $((SW * 42 / 100)) 560 1000)
+# 150 covers the heading, column titles and button row; 56 is one row. Both grow
+# with the font, since everything in the dialog does. Undershooting is the safer
+# error: GTK will not shrink the list below what fits, but it will happily leave
+# a screenful of dead space under two rows if the number is too big.
+[ -n "$H" ] || H=$(clamp $(( (150 + NPROFILES * 56) * FS_PCT / 100 )) 320 $((SH * 80 / 100)) )
+
+CONFIRM=$("$CORE" get confirm_seconds 2>/dev/null)
+[[ "$CONFIRM" =~ ^[0-9]+$ ]] || CONFIRM=0
+
+# --- picker ------------------------------------------------------------------
+SAVED=$("$CORE" saved 2>/dev/null)
+# where to go back to if the new mode turns out to be unusable — where we are
+# now, falling back to the last saved profile
+REVERT_TO=$("$CORE" current-key 2>/dev/null) || REVERT_TO="$SAVED"
+
 rows=()
 while IFS=$'\t' read -r key geom label; do
   [ -n "$key" ] || continue
@@ -44,18 +77,54 @@ done <<<"$LIST"
 
 choice=$(zenity --list --radiolist \
   --title="$TITLE" \
-  --width=440 --height=280 \
-  --text="Currently: <b>$CURRENT</b>${SAVED:+  (saved: $SAVED)}\nPick a profile — one display, one profile at a time." \
+  --width="$W" --height="$H" \
+  --text="<big>Currently <b>$CURRENT</b></big>${SAVED:+  <small>(saved: $SAVED)</small>}\n\nOne display, one profile at a time." \
   --column="" --column="Profile" --column="Resolution" --column="Use for" \
   --hide-column=2 --print-column=2 \
   "${rows[@]}" 2>/dev/null)
 
 # empty = Cancel or window closed
 [ -n "$choice" ] || exit 0
+[ "$choice" = "$REVERT_TO" ] && exit 0   # already there, nothing to do
 
-if out=$("$CORE" "$choice" 2>&1); then
-  notify-send -i video-display "$TITLE" "Switched to $out" 2>/dev/null \
-    || zenity --info --title="$TITLE" --width=300 --text="Switched to <b>$out</b>" 2>/dev/null
-else
+# --- switch ------------------------------------------------------------------
+if ! out=$("$CORE" "$choice" 2>&1); then
   fail "Could not switch:\n\n<tt>$out</tt>"
+fi
+
+# --- confirm, or put it back -------------------------------------------------
+# The whole point: if the new mode is unreadable, or the streaming client cannot
+# follow it, nobody can click anything — so doing nothing has to be what undoes
+# it. Only an explicit click keeps the change.
+if [ "$CONFIRM" -eq 0 ] || [ -z "$REVERT_TO" ]; then
+  notify-send -i video-display "$TITLE" "Switched to $out" 2>/dev/null
+  exit 0
+fi
+
+# --timeout on a question dialog, rather than a progress bar ticking down: on
+# zenity 4.2 the progress dialog's Cancel does not reliably come back as an exit
+# code, and the button that undoes a bad switch is the one thing here that
+# cannot be allowed to be flaky. Exit codes: 0 keep, 1 revert now, 5 timed out.
+zenity --question \
+  --title="$TITLE" \
+  --width=$(( W > 620 ? 620 : W )) \
+  --text="<big>Keep <b>$out</b>?</big>\n\nGoing back to <b>$REVERT_TO</b> in $CONFIRM seconds if you do not answer." \
+  --ok-label="Keep it" \
+  --cancel-label="Go back now" \
+  --timeout="$CONFIRM" 2>/dev/null
+rc=$?
+
+# Only an explicit "Keep it" keeps the change. Every other outcome — the
+# countdown expiring, the dialog never appearing, the session dying — puts the
+# display back, because those are exactly the cases where nobody can see or
+# click anything.
+if [ "$rc" -eq 0 ]; then
+  notify-send -i video-display "$TITLE" "Kept $out" 2>/dev/null
+  exit 0
+fi
+
+if back=$("$CORE" "$REVERT_TO" 2>&1); then
+  notify-send -i video-display "$TITLE" "Not confirmed — back to $back" 2>/dev/null
+else
+  fail "Could not go back to <b>$REVERT_TO</b>:\n\n<tt>$back</tt>\n\nYou are still at $out."
 fi

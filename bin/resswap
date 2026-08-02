@@ -12,7 +12,7 @@
 
 set -uo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 PROG="${0##*/}"
 
 CONFIG="${RESSWAP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/resswap/profiles.conf}"
@@ -23,6 +23,12 @@ OUTPUT=""
 STATE="${XDG_CONFIG_HOME:-$HOME/.config}/resswap/state"
 KEYS=()
 declare -A P_MODE=() P_FB=() P_LABEL=() MODELINE=()
+
+# front-end settings; read back with `resswap get <name>`
+CONFIRM_SECONDS=15   # countdown before an unconfirmed switch is undone; 0 = off
+FONT_SCALE=1.0       # GDK_DPI_SCALE for the picker — text only, not the window
+DIALOG_WIDTH=""      # empty = size the picker from the screen
+DIALOG_HEIGHT=""
 
 die()  { echo "$PROG: error: $*" >&2; exit 1; }
 warn() { echo "$PROG: $*" >&2; }
@@ -69,7 +75,19 @@ load_config() {
         case "$key" in
           output) OUTPUT=$val ;;
           state)  STATE=$(expand_tilde "$val") ;;
-          *)      warn "$CONFIG:$lineno: unknown setting '$key' — ignored" ;;
+          confirm_seconds)
+            if [[ "$val" =~ ^[0-9]+$ ]]; then CONFIRM_SECONDS=$val
+            else warn "$CONFIG:$lineno: confirm_seconds must be a whole number — kept $CONFIRM_SECONDS"; fi ;;
+          font_scale)
+            if [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then FONT_SCALE=$val
+            else warn "$CONFIG:$lineno: font_scale must be a number — kept $FONT_SCALE"; fi ;;
+          dialog_width)
+            if [[ "$val" =~ ^[0-9]+$ ]]; then DIALOG_WIDTH=$val
+            else warn "$CONFIG:$lineno: dialog_width must be a whole number — ignored"; fi ;;
+          dialog_height)
+            if [[ "$val" =~ ^[0-9]+$ ]]; then DIALOG_HEIGHT=$val
+            else warn "$CONFIG:$lineno: dialog_height must be a whole number — ignored"; fi ;;
+          *) warn "$CONFIG:$lineno: unknown setting '$key' — ignored" ;;
         esac
         ;;
       *) warn "$CONFIG:$lineno: cannot parse '$line' — ignored" ;;
@@ -149,6 +167,32 @@ cmd_list() {
   for k in "${KEYS[@]}"; do
     printf '%s\t%s\t%s\n' "$k" "${P_FB[$k]}" "${P_LABEL[$k]}"
   done
+}
+
+# The profile key matching the geometry actually on screen. This is what a
+# front end should revert to, not `saved` — the two disagree whenever X came
+# back at its own default, or someone ran xrandr by hand.
+cmd_current_key() {
+  local cur k; cur=$(current_geom)
+  [ -n "$cur" ] || return 1
+  for k in "${KEYS[@]}"; do
+    [ "${P_FB[$k]}" = "$cur" ] && { printf '%s\n' "$k"; return 0; }
+  done
+  return 1
+}
+
+# Expose config settings to the front ends so they do not parse the file too.
+cmd_get() {
+  case "${1:-}" in
+    confirm_seconds) printf '%s\n' "$CONFIRM_SECONDS" ;;
+    font_scale)      printf '%s\n' "$FONT_SCALE" ;;
+    dialog_width)    printf '%s\n' "$DIALOG_WIDTH" ;;
+    dialog_height)   printf '%s\n' "$DIALOG_HEIGHT" ;;
+    output)          printf '%s\n' "$(resolve_output || true)" ;;
+    state)           printf '%s\n' "$STATE" ;;
+    config)          printf '%s\n' "$CONFIG" ;;
+    ""|*) die "get: unknown setting '${1:-}'" ;;
+  esac
 }
 
 cmd_status() {
@@ -263,7 +307,9 @@ usage: $PROG <profile>     apply a profile and remember it
        $PROG list          profiles, tab-separated (key, framebuffer, label)
        $PROG status        what is active now, and what is available
        $PROG current       framebuffer geometry in use, e.g. 2560x1080
+       $PROG current-key   profile key matching what is on screen right now
        $PROG saved         key of the last profile applied
+       $PROG get <name>    read a config setting (confirm_seconds, font_scale, ...)
        $PROG restore       re-apply the saved profile (use after X restarts)
        $PROG init          write a starter config from the current display
        $PROG doctor        check the setup and report what is wrong
@@ -282,6 +328,8 @@ case "${1:-status}" in
   list)    need_config; cmd_list ;;
   status)  need_config; cmd_status ;;
   current) current_geom ;;
+  current-key) need_config; cmd_current_key ;;
+  get)     load_config >/dev/null 2>&1 || true; cmd_get "${2:-}" ;;
   saved)   load_config >/dev/null 2>&1 || true; saved_profile ;;
   restore) need_config; cmd_restore ;;
   -*)      die "unknown option '$1' (try: $PROG --help)" ;;
